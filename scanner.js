@@ -31,7 +31,12 @@ try { window.acdFlags && (window.acdFlags.scan = 1); } catch (e) { /* ignore */ 
     '<div class="actions" id="continueWrap" style="margin-top:9px" hidden><button class="primary" data-nav="diagnose" type="button">✅ Connected — go to Diagnose →</button></div>' +
     '<div class="actions" style="margin-top:9px"><button class="secondary" id="demoBtn" type="button">🎬 Demo mode: off</button></div>' +
     '<p id="scanStatus" class="hint" role="status">Plug in the adapter, turn the ignition ON, then tap Connect.</p>' +
-    '<details class="compact-details"><summary>More tools</summary><div class="actions"><button class="secondary" id="testBtn" type="button">Test adapter</button><button class="secondary" id="refreshBtn" type="button">Refresh list</button></div></details>' +
+    '<details class="compact-details"><summary>More tools</summary><div class="actions"><button class="secondary" id="testBtn" type="button">Test adapter</button><button class="secondary" id="refreshBtn" type="button">Refresh list</button></div>' +
+      '<div class="actions" style="margin-top:9px"><button class="secondary" id="moduleScanBtn" type="button">🧪 Module scan (experimental)</button></div>' +
+      '<p class="muted small" style="margin:6px 0 0">Research tool — looks for OTHER modules on the car (ABS, airbag, steering, body), not just the engine. Works on most CAN cars (2008+), any make. Read-only, never clears or changes anything. Takes about a minute.</p>' +
+      '<pre id="moduleScanLog" class="small logbox" hidden></pre>' +
+      '<div class="actions" id="moduleScanShareWrap" style="margin-top:9px" hidden><button class="secondary" id="moduleScanShareBtn" type="button">Share results</button></div>' +
+    '</details>' +
     '<pre id="scanLog" class="small logbox" hidden></pre>';
 
   // ---------- Live panel: battery, live data, vehicle info ----------
@@ -59,7 +64,7 @@ try { window.acdFlags && (window.acdFlags.scan = 1); } catch (e) { /* ignore */ 
   //  DEMO MODE: a simulated ELM327 adapter and car. Clearly labelled everywhere. Never real data.
   // ====================================================================
   const demoPlugin = (function () {
-    let t0 = 0, conn = false, cleared = false;
+    let t0 = 0, conn = false, cleared = false, demoHeader = '7E0';
     const H = (n, w) => ('0000' + Math.max(0, Math.round(n)).toString(16).toUpperCase()).slice(-w);
     function car() {
       const t = (Date.now() - t0) / 1000; let rpm, volt, speed = 0;
@@ -103,6 +108,11 @@ try { window.acdFlags && (window.acdFlags.scan = 1); } catch (e) { /* ignore */ 
       if (c === '020D00') return '420D0000\r\r>';
       if (c === '020400') return '4204003C\r\r>';
       if (/^01[0-9A-F]{2}$/.test(c) || /^02[0-9A-F]{4}$/.test(c)) return 'NO DATA\r\r>';
+      // Module scan (experimental): simulate one fake extra module at 7E1 so the feature is
+      // demonstrable without a real car. Every other header behaves as "nothing else there".
+      if (/^ATSH[0-9A-F]{3}$/.test(c)) { demoHeader = c.slice(4); return 'OK\r\r>'; }
+      if (c === '3E00') return (demoHeader === '7E1' || demoHeader === '7DF') ? '7E00\r\r>' : 'NO DATA\r\r>';
+      if (c === '1902FF') return demoHeader === '7E1' ? '590203FF0001020304\r\r>' : 'NO DATA\r\r>';
       return '?\r\r>';
     }
     const dev = { name: 'Demo ELM327 (simulated)', address: 'DE:MO:00:00:00:01', type: 'ble' };
@@ -419,6 +429,95 @@ try { window.acdFlags && (window.acdFlags.scan = 1); } catch (e) { /* ignore */ 
     } finally { end(); }
   }
 
+  // ---------- Module scan (experimental, research tool) ----------
+  // Generic for ANY car, not hardcoded to one make/model: ISO 15765-4 (CAN) reserves the 11-bit
+  // addresses 7E0-7E7 for diagnostic modules on every manufacturer's cars. 7E0 is Engine (already
+  // read by the normal Scan car button) — this sweeps 7E1-7E7 too, which is often where ABS,
+  // airbag, steering and body modules sit, though exactly which address is which module is NOT
+  // standardised and varies by brand/model. This only ever SENDS safe, read-only requests
+  // (UDS "tester present" and "read DTCs") — never a clear/reset/write command — and always
+  // restores the adapter back to the normal engine header (7E0) before finishing, so Scan car and
+  // Diagnose keep working normally afterwards. Results are raw, for research — the app does not
+  // guess which module each address belongs to.
+  const MODULE_HEADERS = ['7E0', '7E1', '7E2', '7E3', '7E4', '7E5', '7E6', '7E7'];
+  async function scanModules() {
+    if (!(await begin())) return;
+    resetSteps();
+    const resultsEl = $('moduleScanLog'), shareWrap = $('moduleScanShareWrap');
+    resultsEl.hidden = true; if (shareWrap) shareWrap.hidden = true;
+    try {
+      wantLink = true;
+      say('Connecting and checking the car first…', '');
+      await prepare();
+      if (isCan !== true) {
+        say('This research tool only works on CAN-based cars (most made from about 2008 onward). This car did not answer in CAN mode, so there is nothing more to try here.', 'bad');
+        return;
+      }
+      const lines = ['Bobby Car Doctor — Module scan (experimental)', new Date().toString(), ''];
+
+      // Step 0: functional/broadcast check (address 7DF). This is the standard OBD-II "ask
+      // everyone at once" address — still completely read-only. It tells us whether ANY module
+      // answers at all on this bus, separately from asking each one by its own direct address.
+      // If a module answers here but never to its own direct address below, that's a sign it may
+      // sit behind a gateway the direct-address sweep can't reach on its own.
+      try {
+        const shOk = await send('ATSH7DF', 2000, 0, true);
+        const bc = /OK/i.test(shOk) ? await send('3E00', 3000, 0, true) : '';
+        const bcCls = OBD.classify(bc);
+        lines.push('7DF (functional/broadcast — asks every module at once): ' + (bcCls.kind === 'data' ? 'at least one module answered — raw reply: ' + JSON.stringify(bc.trim()) : 'no response'));
+      } catch (e) {
+        lines.push('7DF (functional/broadcast): error — ' + (e.message || String(e)));
+      }
+      lines.push('');
+
+      // Step 1: ask each module directly, one at a time (7E0 = engine, 7E1-7E7 = everything else).
+      // The ATSH7E0 restore at the end runs in a `finally` so it happens even if a probe below
+      // errors or times out partway through — the car is never left pointed at the wrong module.
+      let foundExtra = 0;
+      try {
+        for (const hdr of MODULE_HEADERS) {
+          say('Checking module @' + hdr + ' (' + (MODULE_HEADERS.indexOf(hdr) + 1) + '/' + MODULE_HEADERS.length + ')…', '');
+          let line = hdr + ': ';
+          try {
+            const shOk = await send('ATSH' + hdr, 2000, 0, true);
+            if (!/OK/i.test(shOk)) { line += 'could not address this module (adapter did not accept ATSH' + hdr + ')'; lines.push(line); continue; }
+            const tp = await send('3E00', 3000, 0, true); // UDS tester present — safe, read-only "is anyone there?"
+            const cls = OBD.classify(tp);
+            if (cls.kind === 'data' || /^7e/i.test(tp.replace(/\s+/g, ''))) {
+              foundExtra += (hdr !== '7E0') ? 1 : 0;
+              const dtc = await send('1902FF', 6000, 0, true); // UDS read-DTC-by-status (all DTCs) — read-only
+              line += 'RESPONDED — raw tester-present reply: ' + JSON.stringify(tp.trim()) + ' | raw DTC reply: ' + JSON.stringify(dtc.trim());
+            } else {
+              line += 'no response (' + (cls.text || tp.trim() || 'no data') + ')';
+            }
+          } catch (e) {
+            line += 'error — ' + (e.message || String(e));
+          }
+          lines.push(line);
+        }
+      } finally {
+        // Always restore, even if the loop above threw something unexpected we didn't catch.
+        try { await send('ATSH7E0', 2000, 0, true); } catch (e) { /* best effort restore */ }
+      }
+      lines.push('', foundExtra ? (foundExtra + ' module(s) besides the engine responded. Send this to the developer to help figure out what each one is.') : 'No other modules responded on this car with this adapter — only the engine module (7E0) answered.');
+      resultsEl.textContent = lines.join('\n');
+      resultsEl.hidden = false;
+      if (shareWrap) shareWrap.hidden = false;
+      say('Module scan finished. See the results below "More tools".', 'ok');
+    } catch (e) {
+      say(e.message || String(e), 'bad');
+    } finally { end(); }
+  }
+  async function shareModuleScan() {
+    const text = ($('moduleScanLog') && $('moduleScanLog').textContent) || '';
+    if (!text) return;
+    try {
+      const Share = getPlugin('Share');
+      if (Share && Share.share) { await Share.share({ title: 'Bobby Car Doctor — module scan', text }); return; }
+    } catch (e) { /* fall through to clipboard */ }
+    try { await navigator.clipboard.writeText(text); say('Copied the results — paste them in WhatsApp or anywhere.', 'ok'); } catch (e) { /* ignore */ }
+  }
+
   // ---------- Clear codes (OBD service 04). Always asks first. ----------
   async function clearCodes() {
     if (busy) return;
@@ -730,6 +829,8 @@ try { window.acdFlags && (window.acdFlags.scan = 1); } catch (e) { /* ignore */ 
   $('liveBtn').addEventListener('click', toggleLive);
   $('infoBtn').addEventListener('click', readVehicleInfo);
   if ($('diagClearCodesBtn')) $('diagClearCodesBtn').addEventListener('click', clearCodes);
+  if ($('moduleScanBtn')) $('moduleScanBtn').addEventListener('click', scanModules);
+  if ($('moduleScanShareBtn')) $('moduleScanShareBtn').addEventListener('click', shareModuleScan);
   setVoltUi(null); renderTests(); showConn(); syncDemoUi(); resetSteps();
 
   // Let the Diagnose screen trigger a real scan (no typing) and check connection state.
