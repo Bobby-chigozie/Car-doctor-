@@ -642,6 +642,31 @@ function nativePlugin(name) {
   throw new Error(name + ' is not available');
 }
 
+/* ---------- Read aloud: speaks the diagnosis report in plain English (not Pidgin) ---------- */
+let ttsSpeaking = false;
+async function readAloud() {
+  const btn = $('readAloudBtn'), st = $('readAloudStatus');
+  if (!btn) return;
+  try {
+    const TTS = nativePlugin('TextToSpeech');
+    if (ttsSpeaking) {
+      ttsSpeaking = false; btn.textContent = '🔊 Read aloud'; if (st) st.textContent = '';
+      try { await TTS.stop(); } catch (e) { /* ignore */ }
+      return;
+    }
+    const text = (($('vehicleSummary') ? $('vehicleSummary').innerText + '. ' : '') + (report ? report.innerText : '')).trim();
+    if (!text) { if (st) st.textContent = 'Nothing to read yet — diagnose a code first.'; return; }
+    ttsSpeaking = true; btn.textContent = '⏹ Stop reading'; if (st) st.textContent = 'Reading in English…';
+    await TTS.speak({ text: text.slice(0, 4000), lang: 'en-US', rate: 0.9, pitch: 1.0, volume: 1.0, category: 'ambient' });
+  } catch (e) {
+    if (st) st.textContent = 'Could not read this aloud: ' + (e.message || String(e));
+  } finally {
+    ttsSpeaking = false; btn.textContent = '🔊 Read aloud';
+    if (st && st.textContent === 'Reading in English…') st.textContent = '';
+  }
+}
+if ($('readAloudBtn')) $('readAloudBtn').addEventListener('click', readAloud);
+
 /* ======================= SEARCH ONLINE (the one feature that needs internet) ======================= */
 function searchOnlineUrl(c) {
   const d = getCode(c), v = vehicleLine();

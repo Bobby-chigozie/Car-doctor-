@@ -36,6 +36,10 @@ try { window.acdFlags && (window.acdFlags.scan = 1); } catch (e) { /* ignore */ 
       '<p class="muted small" style="margin:6px 0 0">Research tool — looks for OTHER modules on the car (ABS, airbag, steering, body), not just the engine. Works on most CAN cars (2008+), any make. Read-only, never clears or changes anything. Takes about a minute.</p>' +
       '<pre id="moduleScanLog" class="small logbox" hidden></pre>' +
       '<div class="actions" id="moduleScanShareWrap" style="margin-top:9px" hidden><button class="secondary" id="moduleScanShareBtn" type="button">Share results</button></div>' +
+      '<div class="actions" style="margin-top:9px"><button class="secondary" id="deepScanBtn" type="button">🔬 Deep scan (extended)</button><button class="secondary" id="deepScanStopBtn" type="button" hidden>🛑 Stop</button></div>' +
+      '<p class="muted small" style="margin:6px 0 0">If Module scan above found nothing extra, try this. It checks all 256 possible module addresses instead of just the standard 8 — many cars put ABS/airbag/body modules outside the standard range. Read-only, same safety rules. Takes several minutes; you can stop it any time.</p>' +
+      '<pre id="deepScanLog" class="small logbox" hidden></pre>' +
+      '<div class="actions" id="deepScanShareWrap" style="margin-top:9px" hidden><button class="secondary" id="deepScanShareBtn" type="button">Share results</button></div>' +
     '</details>' +
     '<pre id="scanLog" class="small logbox" hidden></pre>';
 
@@ -518,6 +522,83 @@ try { window.acdFlags && (window.acdFlags.scan = 1); } catch (e) { /* ignore */ 
     try { await navigator.clipboard.writeText(text); say('Copied the results — paste them in WhatsApp or anywhere.', 'ok'); } catch (e) { /* ignore */ }
   }
 
+  // ---------- Deep module scan (experimental): wider sweep, 0x700-0x7FF ----------
+  // Same safety rules as the normal Module scan above (read-only tester-present only, always
+  // restores the header afterwards, never clears/writes/bypasses anything) — but checks every
+  // possible 11-bit diagnostic address instead of just the standard 7E0-7E7 range. This matters
+  // because many manufacturers put ABS/airbag/body/gateway modules OUTSIDE the standard OBD-II
+  // range (7E0-7E7 is only reserved for emissions-related modules under SAE J1979) — this sweep
+  // is the only honest way to find those without guessing brand-specific addresses. Can be
+  // stopped early; the header is always restored to 7E0 in the `finally` either way.
+  function hexRange(startHex, endHex) {
+    const start = parseInt(startHex, 16), end = parseInt(endHex, 16), out = [];
+    for (let i = start; i <= end; i++) out.push(i.toString(16).toUpperCase().padStart(3, '0'));
+    return out;
+  }
+  const MODULE_HEADERS_DEEP = hexRange('700', '7FF');
+  let deepScanCancel = false;
+  async function scanModulesDeep() {
+    if (!(await begin())) return;
+    resetSteps();
+    const resultsEl = $('deepScanLog'), shareWrap = $('deepScanShareWrap'), stopBtn = $('deepScanStopBtn');
+    resultsEl.hidden = true; if (shareWrap) shareWrap.hidden = true;
+    deepScanCancel = false;
+    if (stopBtn) stopBtn.hidden = false;
+    try {
+      wantLink = true;
+      say('Connecting and checking the car first…', '');
+      await prepare();
+      if (isCan !== true) {
+        say('This research tool only works on CAN-based cars (most made from about 2008 onward). This car did not answer in CAN mode, so there is nothing more to try here.', 'bad');
+        return;
+      }
+      const lines = ['Bobby Car Doctor — Deep module scan (experimental)', new Date().toString(), 'Checked up to ' + MODULE_HEADERS_DEEP.length + ' addresses (0x700-0x7FF).', ''];
+      const found = [];
+      try {
+        for (let i = 0; i < MODULE_HEADERS_DEEP.length; i++) {
+          if (deepScanCancel) { lines.push('', '(Stopped early by user at address ' + MODULE_HEADERS_DEEP[i] + ')'); break; }
+          const hdr = MODULE_HEADERS_DEEP[i];
+          if (i % 8 === 0) say('Deep scan: checking @' + hdr + ' (' + (i + 1) + '/' + MODULE_HEADERS_DEEP.length + ')…', '');
+          try {
+            const shOk = await send('ATSH' + hdr, 1200, 0, true);
+            if (!/OK/i.test(shOk)) continue;
+            const tp = await send('3E00', 1200, 0, true);
+            const cls = OBD.classify(tp);
+            if (cls.kind === 'data' || /^7[0-9a-f]/i.test(tp.replace(/\s+/g, ''))) found.push({ hdr, tp: tp.trim() });
+          } catch (e) { /* treat as no response and keep going */ }
+        }
+      } finally {
+        try { await send('ATSH7E0', 2000, 0, true); } catch (e) { /* best effort restore */ }
+        if (stopBtn) stopBtn.hidden = true;
+      }
+      if (!found.length) {
+        lines.push('No modules responded on any address checked, besides what the regular Module scan already found. On this car and adapter, nothing else appears reachable through this OBD port.');
+      } else {
+        lines.push(found.length + ' address(es) responded:');
+        for (const f of found) lines.push('  ' + f.hdr + ': ' + JSON.stringify(f.tp));
+        lines.push('', 'Send this to the developer with the car\'s make/model/year — this is real, useful data even though we don\'t yet know what each address is.');
+      }
+      resultsEl.textContent = lines.join('\n');
+      resultsEl.hidden = false;
+      if (shareWrap) shareWrap.hidden = false;
+      say(deepScanCancel ? 'Deep scan stopped.' : 'Deep scan finished. See the results below "More tools".', 'ok');
+    } catch (e) {
+      say(e.message || String(e), 'bad');
+    } finally {
+      if (stopBtn) stopBtn.hidden = true;
+      end();
+    }
+  }
+  async function shareDeepScan() {
+    const text = ($('deepScanLog') && $('deepScanLog').textContent) || '';
+    if (!text) return;
+    try {
+      const Share = getPlugin('Share');
+      if (Share && Share.share) { await Share.share({ title: 'Bobby Car Doctor — deep module scan', text }); return; }
+    } catch (e) { /* fall through to clipboard */ }
+    try { await navigator.clipboard.writeText(text); say('Copied the results — paste them in WhatsApp or anywhere.', 'ok'); } catch (e) { /* ignore */ }
+  }
+
   // ---------- Clear codes (OBD service 04). Always asks first. ----------
   async function clearCodes() {
     if (busy) return;
@@ -831,6 +912,9 @@ try { window.acdFlags && (window.acdFlags.scan = 1); } catch (e) { /* ignore */ 
   if ($('diagClearCodesBtn')) $('diagClearCodesBtn').addEventListener('click', clearCodes);
   if ($('moduleScanBtn')) $('moduleScanBtn').addEventListener('click', scanModules);
   if ($('moduleScanShareBtn')) $('moduleScanShareBtn').addEventListener('click', shareModuleScan);
+  if ($('deepScanBtn')) $('deepScanBtn').addEventListener('click', scanModulesDeep);
+  if ($('deepScanStopBtn')) $('deepScanStopBtn').addEventListener('click', () => { deepScanCancel = true; });
+  if ($('deepScanShareBtn')) $('deepScanShareBtn').addEventListener('click', shareDeepScan);
   setVoltUi(null); renderTests(); showConn(); syncDemoUi(); resetSteps();
 
   // Let the Diagnose screen trigger a real scan (no typing) and check connection state.
